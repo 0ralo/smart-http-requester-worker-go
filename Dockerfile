@@ -18,6 +18,4 @@ WORKDIR /
 
 COPY --from=builder /my-go-app /my-go-app
 
-EXPOSE 8080
-
 ENTRYPOINT ["/my-go-app"]
