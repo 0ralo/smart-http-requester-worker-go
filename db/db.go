@@ -63,7 +63,7 @@ func ClaimTask(ctx context.Context, conn *sqlx.DB, id uuid.UUID, expected int) (
 	err := conn.GetContext(ctx, &task, `
         UPDATE tasks
         SET status = 'running', attempt_count = attempt_count + 1,
-            updated_at = NOW(), result = NULL
+            updated_at = timezone('UTC', NOW()), result = NULL
         WHERE id = $1 AND status = 'pending'
           AND attempt_count = $2 AND attempt_count < max_attempts
         RETURNING id, url, method, headers, body, attempt_count`, id, expected)
@@ -77,7 +77,7 @@ func GetState(ctx context.Context, conn *sqlx.DB, id uuid.UUID) (State, error) {
 	var state State
 	err := conn.GetContext(ctx, &state, `
         SELECT status, attempt_count, max_attempts, method, COALESCE(result->>'error', '') AS reason,
-               (updated_at IS NULL OR updated_at < NOW() - INTERVAL '60 seconds') AS expired
+               (updated_at IS NULL OR updated_at < timezone('UTC', NOW()) - INTERVAL '60 seconds') AS expired
         FROM tasks WHERE id = $1`, id)
 	return state, err
 }
@@ -88,7 +88,7 @@ func CompleteTask(ctx context.Context, conn *sqlx.DB, task Task, result string) 
 
 	res, err := conn.ExecContext(ctx, `
         UPDATE tasks
-        SET status = 'done', updated_at = NOW(),
+        SET status = 'done', updated_at = timezone('UTC', NOW()),
             result = jsonb_build_object('result', $3::text)
         WHERE id = $1 AND status = 'running' AND attempt_count = $2`,
 		task.ID, task.AttemptCount, result)
@@ -114,7 +114,7 @@ func FailAttempt(ctx context.Context, conn *sqlx.DB, task Task, retryable bool, 
         UPDATE tasks
         SET status = CASE WHEN $3::boolean AND attempt_count < max_attempts
                           THEN 'pending' ELSE 'failed' END,
-            updated_at = NOW(), result = jsonb_build_object('error', $4::text)
+            updated_at = timezone('UTC', NOW()), result = jsonb_build_object('error', $4::text)
         WHERE id = $1 AND status = 'running' AND attempt_count = $2
         RETURNING status`, task.ID, task.AttemptCount, retryable, reason)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -129,7 +129,7 @@ func FailExhausted(ctx context.Context, conn *sqlx.DB, id uuid.UUID) error {
 	var changed uuid.UUID
 	return conn.GetContext(ctx, &changed, `
 		UPDATE tasks
-		SET status = 'failed', updated_at = NOW(),
+		SET status = 'failed', updated_at = timezone('UTC', NOW()),
 		    result = jsonb_build_object('error', 'attempt limit reached')
 		WHERE id = $1 AND status = 'pending' AND attempt_count >= max_attempts
 		RETURNING id`, id)

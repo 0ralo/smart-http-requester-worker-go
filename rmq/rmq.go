@@ -46,6 +46,7 @@ func subscribe(conn *amqp.Connection, queue, consumer string, prefetch int) (<-c
 	if err != nil {
 		return nil, err
 	}
+	// Основная очередь и TTL-очереди уже объявлены API. В исходном API нет привязки failed.
 	if _, err := ch.QueueDeclare("tasks.dlq", true, false, false, false, nil); err != nil {
 		return nil, err
 	}
