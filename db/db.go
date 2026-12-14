@@ -1,10 +1,11 @@
 package db
 
 import (
-	"database/sql/driver"
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,76 +13,124 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// JSONB type for working with JSON fields in PostgreSQL
-type JSONB map[string]string
+const queryTimeout = 5 * time.Second
 
-func (j *JSONB) Scan(value any) error {
-	if value == nil {
-		*j = nil
+var ErrOwnershipLost = errors.New("task no longer belongs to this attempt")
+
+type Headers map[string]string
+
+func (h *Headers) Scan(src any) error {
+	if src == nil {
+		*h = nil
 		return nil
 	}
-
-	bytes, ok := value.([]byte)
+	raw, ok := src.([]byte)
 	if !ok {
-		return fmt.Errorf("invalid type for JSONB")
+		return fmt.Errorf("unexpected JSONB type %T", src)
 	}
-
-	return json.Unmarshal(bytes, j)
+	return json.Unmarshal(raw, h)
 }
 
-func (j JSONB) Value() (driver.Value, error) {
-	if j == nil {
-		return nil, nil
-	}
-	return json.Marshal(j)
-}
-
-// Task struct for HTTP request tasks
 type Task struct {
-	ID           uuid.UUID  `db:"id"`
-	UserID       *int       `db:"user_id"` // nullable
-	URL          string     `db:"url"`
-	Method       string     `db:"method"`
-	Headers      JSONB      `db:"headers"`
-	Result       JSONB      `db:"result"`
-	Body         *string    `db:"body"` // nullable
-	Status       string     `db:"status"`
-	AttemptCount int        `db:"attempt_count"`
-	MaxAttempts  int        `db:"max_attempts"`
-	CreatedAt    *time.Time `db:"created_at"`
-	UpdatedAt    *time.Time `db:"updated_at"`
+	ID           uuid.UUID `db:"id"`
+	URL          string    `db:"url"`
+	Method       string    `db:"method"`
+	Headers      Headers   `db:"headers"`
+	Body         *string   `db:"body"`
+	AttemptCount int       `db:"attempt_count"`
 }
 
-// ConnectDB establishes a connection to the database
-func ConnectDB(dbURL string) (*sqlx.DB, error) {
-	db, err := sqlx.Connect("postgres", dbURL)
+type State struct {
+	MaxAttempts  int    `db:"max_attempts"`
+	Status       string `db:"status"`
+	AttemptCount int    `db:"attempt_count"`
+	Method       string `db:"method"`
+	Reason       string `db:"reason"`
+	Expired      bool   `db:"expired"`
+}
+
+func ConnectDB(url string) (*sqlx.DB, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	return sqlx.ConnectContext(ctx, "postgres", url)
+}
+
+func ClaimTask(ctx context.Context, conn *sqlx.DB, id uuid.UUID, expected int) (Task, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	var task Task
+	err := conn.GetContext(ctx, &task, `
+        UPDATE tasks
+        SET status = 'running', attempt_count = attempt_count + 1,
+            updated_at = NOW(), result = NULL
+        WHERE id = $1 AND status = 'pending'
+          AND attempt_count = $2 AND attempt_count < max_attempts
+        RETURNING id, url, method, headers, body, attempt_count`, id, expected)
+	return task, err
+}
+
+func GetState(ctx context.Context, conn *sqlx.DB, id uuid.UUID) (State, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	var state State
+	err := conn.GetContext(ctx, &state, `
+        SELECT status, attempt_count, max_attempts, method, COALESCE(result->>'error', '') AS reason,
+               (updated_at IS NULL OR updated_at < NOW() - INTERVAL '60 seconds') AS expired
+        FROM tasks WHERE id = $1`, id)
+	return state, err
+}
+
+func CompleteTask(ctx context.Context, conn *sqlx.DB, task Task, result string) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	res, err := conn.ExecContext(ctx, `
+        UPDATE tasks
+        SET status = 'done', updated_at = NOW(),
+            result = jsonb_build_object('result', $3::text)
+        WHERE id = $1 AND status = 'running' AND attempt_count = $2`,
+		task.ID, task.AttemptCount, result)
 	if err != nil {
-		log.Printf("Error connecting to database: %v", err)
-		return nil, err
+		return err
 	}
-
-	// Verify the connection
-	if err := db.Ping(); err != nil {
-		log.Printf("Error pinging database: %v", err)
-		return nil, err
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
 	}
-
-	return db, nil
+	if n == 0 {
+		return ErrOwnershipLost
+	}
+	return nil
 }
 
-func GetTaskById(db *sqlx.DB, task_id uuid.UUID) (Task, error) {
-	var task Task
-	err := db.Get(&task, "select id, user_id, url, method, headers, body, status, attempt_count, max_attempts, result, created_at, updated_at from tasks where id = $1", task_id)
-	return task, err
+func FailAttempt(ctx context.Context, conn *sqlx.DB, task Task, retryable bool, reason string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	var status string
+	err := conn.GetContext(ctx, &status, `
+        UPDATE tasks
+        SET status = CASE WHEN $3::boolean AND attempt_count < max_attempts
+                          THEN 'pending' ELSE 'failed' END,
+            updated_at = NOW(), result = jsonb_build_object('error', $4::text)
+        WHERE id = $1 AND status = 'running' AND attempt_count = $2
+        RETURNING status`, task.ID, task.AttemptCount, retryable, reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrOwnershipLost
+	}
+	return status, err
 }
 
-func UpdateTaskCount(db *sqlx.DB, task_id uuid.UUID) (Task, error) {
-	var task Task
-	err := db.Get(&task, "update tasks set updated_at = now(), attempt_count = attempt_count + 1 where id = $1 returning *", task_id)
-	return task, err
-}
-
-func UpdateResult(db *sqlx.DB, task_id uuid.UUID, result string) error {
-	_, err := db.Exec("update tasks set status='done', attempt_count = attempt_count + 1, updated_at=now(), result=jsonb_build_object('result', $1::text) where id = $2", result, task_id)
-	return err
+func FailExhausted(ctx context.Context, conn *sqlx.DB, id uuid.UUID) error {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	var changed uuid.UUID
+	return conn.GetContext(ctx, &changed, `
+		UPDATE tasks
+		SET status = 'failed', updated_at = NOW(),
+		    result = jsonb_build_object('error', 'attempt limit reached')
+		WHERE id = $1 AND status = 'pending' AND attempt_count >= max_attempts
+		RETURNING id`, id)
 }

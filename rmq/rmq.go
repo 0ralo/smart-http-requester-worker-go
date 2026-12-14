@@ -1,145 +1,126 @@
 package rmq
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
-
-	"math"
+	"time"
 
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
-	"oralo.website/m/db"
 )
 
-// Connection struct for managing RabbitMQ connections
+const dlx = "tasks.dlx"
+
+var retryQueues = [...]string{
+	"tasks.retry.1s", "tasks.retry.2s", "tasks.retry.4s", "tasks.retry.8s",
+	"tasks.retry.16s", "tasks.retry.32s", "tasks.retry.64s",
+}
+
+type Message struct {
+	TaskID        uuid.UUID `json:"task_id"`
+	ExpectedCount int       `json:"expected_count,omitempty"`
+}
+
 type Connection struct {
-	Conn    *amqp.Connection
-	Channel *amqp.Channel
-	Msgs    <-chan amqp.Delivery
+	conn *amqp.Connection
+	Msgs <-chan amqp.Delivery
 }
 
-const DLX_EXCHANGE = "tasks.dlx"
-
-var RETRY_QUEUES = [7]string{
-	"tasks.retry.1s",
-	"tasks.retry.2s",
-	"tasks.retry.4s",
-	"tasks.retry.8s",
-	"tasks.retry.16s",
-	"tasks.retry.32s",
-	"tasks.retry.64s",
-}
-
-// ConnectRMQ establishes connection to RabbitMQ and sets up the queue consumer
-func ConnectRMQ(rmqURL, queueName, consumerName string) (*Connection, error) {
-	conn, err := amqp.Dial(rmqURL)
+func ConnectRMQ(url, queue, consumer string, prefetch int) (*Connection, error) {
+	conn, err := amqp.Dial(url)
 	if err != nil {
-		log.Printf("Error connecting to RabbitMQ: %v", err)
 		return nil, err
 	}
+	msgs, err := subscribe(conn, queue, consumer, prefetch)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &Connection{conn: conn, Msgs: msgs}, nil
+}
 
+func subscribe(conn *amqp.Connection, queue, consumer string, prefetch int) (<-chan amqp.Delivery, error) {
 	ch, err := conn.Channel()
 	if err != nil {
-		log.Printf("Error creating channel: %v", err)
-		conn.Close()
 		return nil, err
 	}
+	if _, err := ch.QueueDeclare("tasks.dlq", true, false, false, false, nil); err != nil {
+		return nil, err
+	}
+	if err := ch.QueueBind("tasks.dlq", "failed", dlx, false, nil); err != nil {
+		return nil, err
+	}
+	if err := ch.Qos(prefetch, 0, false); err != nil {
+		return nil, err
+	}
+	return ch.Consume(queue, consumer, false, false, false, false, nil) // autoAck=false
+}
 
-	msgs, err := ch.Consume(
-		queueName,    // queue name
-		consumerName, // consumer name
-		true,         // auto-ack
-		false,        // exclusive
-		false,        // no-local
-		false,        // no-wait
-		nil,          // args
-	)
+func (c *Connection) Close() error {
+	return c.conn.CloseDeadline(time.Now().Add(5 * time.Second))
+}
+
+func retryKey(attempt int) (string, error) {
+	if attempt < 1 {
+		return "", errors.New("attempt must be positive")
+	}
+	return retryQueues[min(attempt-1, len(retryQueues)-1)], nil
+}
+
+func (c *Connection) Retry(ctx context.Context, id uuid.UUID, attempt int) error {
+	key, err := retryKey(attempt)
 	if err != nil {
-		log.Printf("Error setting up consumer: %v", err)
-		ch.Close()
-		conn.Close()
-		return nil, err
+		return err
 	}
-
-	return &Connection{
-		Conn:    conn,
-		Channel: ch,
-		Msgs:    msgs,
-	}, nil
+	return c.publish(ctx, key, Message{TaskID: id, ExpectedCount: attempt})
 }
 
-type TaskRMQ struct {
-	TaskId uuid.UUID `json:"task_id"`
+func (c *Connection) Failed(ctx context.Context, id uuid.UUID, attempt int, reason string) error {
+	return c.publish(ctx, "failed", map[string]any{
+		"task_id": id, "attempts": attempt, "error": reason,
+	})
 }
 
-type TaskRMQError struct {
-	TaskId   uuid.UUID `json:"task_id"`
-	Error    string    `json:"error"`
-	Attempts int       `json:"attempts"`
-}
-
-// Close closes the RabbitMQ connection
-func (rc *Connection) Close() error {
-	if rc.Channel != nil {
-		if err := rc.Channel.Close(); err != nil {
-			log.Printf("Error closing channel: %v", err)
-			return err
-		}
+func (c *Connection) publish(ctx context.Context, key string, payload any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
 	}
-
-	if rc.Conn != nil {
-		if err := rc.Conn.Close(); err != nil {
-			log.Printf("Error closing connection: %v", err)
-			return err
-		}
+	ch, err := c.conn.Channel()
+	if err != nil {
+		return err
 	}
-
-	return nil
-}
-
-func SendToRetry(rc *Connection, task db.Task, error string) error {
-	channel := rc.Channel
-	index := int(math.Min(float64(task.AttemptCount-1), 7))
-	if task.AttemptCount < task.MaxAttempts {
-		payload, err := json.Marshal(TaskRMQ{TaskId: task.ID})
-		if err != nil {
-			log.Printf("Cannot marshal task")
-			return err
-		}
-		err = channel.Publish(
-			"tasks.dlx",
-			RETRY_QUEUES[index],
-			false,
-			false,
-			amqp.Publishing{
-				ContentType: "text/plain",
-				Body:        payload,
-			},
-		)
-		if err != nil {
-			log.Printf("Cannot publish message back to rmq")
-		}
-
-		log.Printf("send to %v", RETRY_QUEUES[index])
-	} else {
-		payload, err := json.Marshal(TaskRMQError{TaskId: task.ID, Error: fmt.Sprintf("Attempt limit reached: %v + error: %v", task.AttemptCount, error), Attempts: task.AttemptCount})
-		err = channel.Publish(
-			"tasks.dlx",
-			"failed",
-			false,
-			false,
-			amqp.Publishing{
-				ContentType: "text/plain",
-				Body:        payload,
-			},
-		)
-		if err != nil {
-			log.Printf("Cannot publish message back to rmq")
-			return err
-		}
-		log.Printf("Successfuly send to failed queue")
+	defer ch.Close()
+	if err := ch.Confirm(false); err != nil {
+		return err
 	}
-
-	return nil
+	returned := ch.NotifyReturn(make(chan amqp.Return, 1))
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx, dlx, key, true, false, amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		Body:         body,
+	})
+	if err != nil {
+		return err
+	}
+	ok, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("broker did not confirm publication")
+	}
+	select {
+	case msg, open := <-returned:
+		if !open {
+			return errors.New("publication channel closed")
+		}
+		return fmt.Errorf("unroutable message to %s: %s", key, msg.ReplyText)
+	default:
+		return nil
+	}
 }
